@@ -20,7 +20,7 @@ import (
  4. 都没有则用配置的默认档位
 */
 
-var errNoAccount = errors.New("没有可用账号，请先在管理页添加并启用账号")
+var errNoAccount = errors.New("没有可用账号：请检查账号是否已启用、登录态是否有效、额度是否用尽或正在冷却")
 
 // callSpec 描述一次网关调用。
 type callSpec struct {
@@ -357,22 +357,62 @@ func (a *App) refreshAccount(ctx context.Context, acc Account) (Account, bool) {
 	return updated, true
 }
 
+// freshAccount 在 token 即将过期时续期，返回可用的账号副本。
+func (a *App) freshAccount(ctx context.Context, acc Account) Account {
+	if !tokenExpiring(acc) {
+		return acc
+	}
+	if refreshed, ok := a.refreshAccount(ctx, acc); ok {
+		return refreshed
+	}
+	return acc
+}
+
+// beginRequest 登记一次进行中的请求（用于负载均衡与「进行中」计数）。
+func (a *App) beginRequest(accountID string) func() {
+	if accountID == "" {
+		return func() {}
+	}
+	a.mu.Lock()
+	a.inFlight[accountID]++
+	a.mu.Unlock()
+	return func() {
+		a.mu.Lock()
+		if a.inFlight[accountID] <= 1 {
+			delete(a.inFlight, accountID)
+		} else {
+			a.inFlight[accountID]--
+		}
+		a.mu.Unlock()
+	}
+}
+
+// inFlightCount 返回某账号当前进行中的请求数。
+func (a *App) inFlightCount(accountID string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inFlight[accountID]
+}
+
 // openStream 选账号并建立上游流。首个事件前允许换号重试。
 func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, Account, error) {
 	var lastErr error
+	exclude := make(map[string]bool, 3)
 	for attempt := 0; attempt < 3; attempt++ {
-		acc, ok := a.store.PickAccount(call.edition, true)
+		acc, ok := a.store.PickAccount(call.edition, PickOptions{
+			ForProxy: true,
+			Model:    call.model,
+			Exclude:  exclude,
+			Load:     a.inFlightCount,
+		})
 		if !ok {
 			if lastErr != nil {
 				return nil, Account{}, lastErr
 			}
 			return nil, Account{}, errNoAccount
 		}
-		if tokenExpiring(acc) {
-			if refreshed, ok := a.refreshAccount(ctx, acc); ok {
-				acc = refreshed
-			}
-		}
+		exclude[acc.ID] = true
+		acc = a.freshAccount(ctx, acc)
 		req := call.chatRequest(acc)
 		ch, err := streamChat(ctx, req)
 		if err == nil {
@@ -380,6 +420,9 @@ func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, 
 		}
 		lastErr = err
 		status := statusOf(err)
+		if status == 0 {
+			status = statusFromMessage(err.Error())
+		}
 		if isRequestError(status) {
 			return nil, acc, err
 		}
@@ -391,11 +434,17 @@ func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, 
 				} else {
 					lastErr = err2
 					status = statusOf(err2)
+					if status == 0 {
+						status = statusFromMessage(err2.Error())
+					}
 					acc = refreshed
 				}
 			}
 		}
-		a.store.MarkFailure(acc.ID, status, err.Error())
+		a.store.MarkFailure(acc.ID, status, lastErr.Error())
+		if quotaExhaustedSignal(status, lastErr.Error()) {
+			a.store.MarkQuotaExhausted(acc.ID, 0, lastErr.Error())
+		}
 	}
 	return nil, Account{}, lastErr
 }
@@ -537,6 +586,8 @@ func (a *App) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		openAIError(w, statusOr(statusOf(err), http.StatusServiceUnavailable), "upstream_error", err.Error())
 		return
 	}
+	done := a.beginRequest(acc.ID)
+	defer done()
 
 	id := "chatcmpl-" + uuidCompact()
 	created := time.Now().Unix()
@@ -676,6 +727,8 @@ func (a *App) handleResponses(w http.ResponseWriter, r *http.Request) {
 		openAIError(w, statusOr(statusOf(err), http.StatusServiceUnavailable), "upstream_error", err.Error())
 		return
 	}
+	done := a.beginRequest(acc.ID)
+	defer done()
 
 	id := "resp_" + uuidCompact()
 	created := time.Now().Unix()
@@ -812,6 +865,8 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 		anthropicError(w, statusOr(statusOf(err), http.StatusBadGateway), kind, err.Error())
 		return
 	}
+	done := a.beginRequest(acc.ID)
+	defer done()
 
 	id := "msg_" + uuidCompact()
 
@@ -987,7 +1042,7 @@ func (a *App) modelCatalog(ctx context.Context, edition string) []ModelInfo {
 	for _, m := range defaultModelList {
 		add(m)
 	}
-	if acc, ok := a.store.PickAccount(edition, false); ok {
+	if acc, ok := a.store.PickAccount(edition, PickOptions{NoPersist: true}); ok {
 		ed := editionOf(edition)
 		for _, m := range fetchUpstreamModels(ctx, ed, acc) {
 			add(m)

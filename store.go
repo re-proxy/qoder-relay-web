@@ -66,6 +66,12 @@ type Account struct {
 
 	Plan  *Plan  `json:"plan,omitempty"`
 	Quota *Quota `json:"quota,omitempty"`
+	// QuotaCheckedAt 是最近一次成功拉取额度的时刻。
+	QuotaCheckedAt int64 `json:"quota_checked_at,omitempty"`
+	// QuotaExhaustedAt 非 0 表示额度已用尽，账号停止接取请求（0 表示未耗尽）。
+	QuotaExhaustedAt int64 `json:"quota_exhausted_at,omitempty"`
+	// QuotaResetAt 是预计额度恢复的时刻；0 表示未知，需等额度复查或手动恢复。
+	QuotaResetAt int64 `json:"quota_reset_at,omitempty"`
 
 	Status     string `json:"status"` // active | needs_relogin | disabled
 	LastError  string `json:"last_error,omitempty"`
@@ -122,6 +128,8 @@ type Usage struct {
 
 // State 是整体加密落盘的网关状态。
 type State struct {
+	// Schema 用于给新增字段做一次性默认值迁移。
+	Schema   int                     `json:"schema,omitempty"`
 	Accounts []Account               `json:"accounts"`
 	Keys     []APIKey                `json:"keys"`
 	Models   map[string]ModelSetting `json:"models"`
@@ -130,7 +138,15 @@ type State struct {
 	CheckinLog []CheckinLogEntry `json:"checkin_log,omitempty"`
 	// Proxy 保存反代监听配置。
 	Proxy ProxyConfig `json:"proxy"`
+	// Routing 保存选号策略，Probe 保存可用性检测配置。
+	Routing RoutingConfig `json:"routing"`
+	Probe   ProbeSetting  `json:"probe"`
+	// Availability 保存最近一轮（账号 × 模型）检测结果。
+	Availability []Availability `json:"availability,omitempty"`
 }
+
+// stateSchema 是当前状态文件结构版本。
+const stateSchema = 1
 
 // ProxyConfig 是内置反向代理的配置。
 type ProxyConfig struct {
@@ -138,6 +154,51 @@ type ProxyConfig struct {
 	Host              string `json:"host"`
 	DomesticPort      int    `json:"domestic_port"`
 	InternationalPort int    `json:"international_port"`
+}
+
+// 选号模式。
+const (
+	// modeBalance 是负载均衡：把并发与额度摊到整个账号池。
+	modeBalance = "balance"
+	// modeDrain 是顺序耗尽：固定用一个账号，额度用尽后再换下一个。
+	modeDrain = "drain"
+)
+
+// RoutingConfig 是账号池的选号策略。
+type RoutingConfig struct {
+	Mode string `json:"mode"` // balance | drain
+	// QuotaGuard 开启后，额度用尽的账号停止接取请求（顺序耗尽模式恒开启）。
+	QuotaGuard bool `json:"quota_guard"`
+	// QuotaRefresh 是额度巡检间隔（分钟，0 表示关闭巡检）。
+	QuotaRefresh int `json:"quota_refresh_min"`
+	// DrainCursor 记录每个档位当前正在耗尽的账号 ID。
+	DrainCursor map[string]string `json:"drain_cursor,omitempty"`
+}
+
+// ProbeSetting 是逐账号逐模型可用性检测的配置。
+type ProbeSetting struct {
+	Enabled bool `json:"enabled"`
+	// IntervalMin 是自动检测间隔（分钟）。
+	IntervalMin int `json:"interval_min"`
+	// Models 为空表示使用模型目录（每个档位最多取 probeModelLimit 个）。
+	Models []string `json:"models,omitempty"`
+	// Concurrency 是单轮检测的并发数。
+	Concurrency int `json:"concurrency,omitempty"`
+	// Cloud 为真时也检测 PAT / Cloud 后端账号（每次会创建会话，开销较大）。
+	Cloud bool `json:"cloud,omitempty"`
+}
+
+// Availability 是一条（账号 × 模型）可用性探测结果。
+type Availability struct {
+	AccountID string `json:"account_id"`
+	Model     string `json:"model"`
+	OK        bool   `json:"ok"`
+	Status    int    `json:"status,omitempty"`
+	LatencyMS int64  `json:"latency_ms,omitempty"`
+	Error     string `json:"error,omitempty"`
+	// Quota 表示这次失败是额度用尽导致。
+	Quota bool  `json:"quota_exhausted,omitempty"`
+	At    int64 `json:"at"`
 }
 
 // CheckinLogEntry 是一条签到记录。
@@ -203,6 +264,7 @@ func openStore(dir, masterKey string) (*Store, error) {
 
 func newState() State {
 	return State{
+		Schema: stateSchema,
 		Keys:   []APIKey{},
 		Models: map[string]ModelSetting{},
 		Usage:  []Usage{},
@@ -211,6 +273,17 @@ func newState() State {
 			Host:              "0.0.0.0",
 			DomesticPort:      7891,
 			InternationalPort: 7892,
+		},
+		Routing: RoutingConfig{
+			Mode:         modeBalance,
+			QuotaGuard:   true,
+			QuotaRefresh: 15,
+			DrainCursor:  map[string]string{},
+		},
+		Probe: ProbeSetting{
+			Enabled:     false,
+			IntervalMin: 30,
+			Concurrency: 3,
 		},
 	}
 }
@@ -243,6 +316,31 @@ func (s *Store) normalizeLocked() {
 	}
 	if s.state.Proxy.Host == "" {
 		s.state.Proxy.Host = "0.0.0.0"
+	}
+
+	// 旧版本状态文件没有选号/检测配置：一次性补默认值，之后保留用户的显式选择。
+	if s.state.Schema < stateSchema {
+		if s.state.Routing.Mode == "" {
+			s.state.Routing.Mode = modeBalance
+		}
+		if s.state.Routing.QuotaRefresh == 0 {
+			s.state.Routing.QuotaRefresh = 15
+		}
+		if !s.state.Routing.QuotaGuard {
+			s.state.Routing.QuotaGuard = true
+		}
+		if s.state.Probe.IntervalMin == 0 {
+			s.state.Probe.IntervalMin = 30
+		}
+		if s.state.Probe.Concurrency == 0 {
+			s.state.Probe.Concurrency = 3
+		}
+		s.state.Schema = stateSchema
+	}
+	s.state.Routing = normalizeRouting(s.state.Routing)
+	s.state.Probe = normalizeProbe(s.state.Probe)
+	if len(s.state.Availability) > maxAvailabilityEntries {
+		s.state.Availability = s.state.Availability[len(s.state.Availability)-maxAvailabilityEntries:]
 	}
 }
 
@@ -443,17 +541,34 @@ func (s *Store) UpdateAccount(id string, fn func(*Account)) (Account, bool, erro
 	return Account{}, false, nil
 }
 
-// RemoveAccount 删除账号。
+// RemoveAccount 删除账号，并清理它的检测结果与顺序耗尽游标。
 func (s *Store) RemoveAccount(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, a := range s.state.Accounts {
 		if a.ID == id {
 			s.state.Accounts = append(s.state.Accounts[:i], s.state.Accounts[i+1:]...)
+			s.dropAvailabilityLocked(id)
+			for edition, cursor := range s.state.Routing.DrainCursor {
+				if cursor == id {
+					delete(s.state.Routing.DrainCursor, edition)
+				}
+			}
 			return true, s.saveLocked()
 		}
 	}
 	return false, nil
+}
+
+// dropAvailabilityLocked 删除某账号的可用性结果。调用方必须已持有 s.mu。
+func (s *Store) dropAvailabilityLocked(accountID string) {
+	kept := s.state.Availability[:0]
+	for _, r := range s.state.Availability {
+		if r.AccountID != accountID {
+			kept = append(kept, r)
+		}
+	}
+	s.state.Availability = kept
 }
 
 // Counts 返回各档位账号数量统计。
@@ -581,7 +696,7 @@ func (s *Store) SetModel(id string, setting ModelSetting) error {
 
 const maxUsageEntries = 2000
 
-// Record 追加一条用量记录（自动裁剪到上限）。
+// Record 追加一条用量记录（自动裁剪到上限），并顺带更新账号最近使用时间。
 func (s *Store) Record(u Usage) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -591,6 +706,14 @@ func (s *Store) Record(u Usage) {
 	s.state.Usage = append(s.state.Usage, u)
 	if len(s.state.Usage) > maxUsageEntries {
 		s.state.Usage = s.state.Usage[len(s.state.Usage)-maxUsageEntries:]
+	}
+	if u.AccountID != "" {
+		for i := range s.state.Accounts {
+			if s.state.Accounts[i].ID == u.AccountID {
+				s.state.Accounts[i].LastUsedAt = u.Time
+				break
+			}
+		}
 	}
 	_ = s.saveLocked()
 }
@@ -673,113 +796,205 @@ func (s *Store) SetProxyConfig(p ProxyConfig) error {
 	return s.saveLocked()
 }
 
-/* ---------------- 账号选择 ---------------- */
+/* ---------------- 选号策略 / 可用性检测 ---------------- */
+
+// maxAvailabilityEntries 是可用性结果的上限（账号数 × 模型数通常远小于此）。
+const maxAvailabilityEntries = 600
+
+// normalizeRouting 收敛选号配置的取值。
+func normalizeRouting(cfg RoutingConfig) RoutingConfig {
+	if cfg.Mode != modeDrain {
+		cfg.Mode = modeBalance
+	}
+	if cfg.QuotaRefresh < 0 {
+		cfg.QuotaRefresh = 0
+	}
+	if cfg.QuotaRefresh > 1440 {
+		cfg.QuotaRefresh = 1440
+	}
+	if cfg.DrainCursor == nil {
+		cfg.DrainCursor = map[string]string{}
+	}
+	return cfg
+}
+
+// normalizeProbe 收敛检测配置的取值。
+func normalizeProbe(p ProbeSetting) ProbeSetting {
+	if p.IntervalMin <= 0 {
+		p.IntervalMin = defaultProbeIntervalMin
+	}
+	if p.IntervalMin < probeMinIntervalMin {
+		p.IntervalMin = probeMinIntervalMin
+	}
+	if p.IntervalMin > 1440 {
+		p.IntervalMin = 1440
+	}
+	if p.Concurrency <= 0 {
+		p.Concurrency = 3
+	}
+	if p.Concurrency > maxProbeConcurrency {
+		p.Concurrency = maxProbeConcurrency
+	}
+	models := make([]string, 0, len(p.Models))
+	seen := map[string]bool{}
+	for _, m := range p.Models {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		models = append(models, m)
+	}
+	p.Models = models
+	if len(p.Models) == 0 {
+		p.Models = nil
+	}
+	return p
+}
+
+// Routing 返回选号配置副本。
+func (s *Store) Routing() RoutingConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.state.Routing
+	cfg.DrainCursor = map[string]string{}
+	for k, v := range s.state.Routing.DrainCursor {
+		cfg.DrainCursor[k] = v
+	}
+	return cfg
+}
+
+// SetRouting 覆盖选号配置。
+func (s *Store) SetRouting(cfg RoutingConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.Routing = normalizeRouting(cfg)
+	return s.saveLocked()
+}
+
+// ProbeSetting 返回可用性检测配置副本。
+func (s *Store) ProbeSetting() ProbeSetting {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.state.Probe
+	p.Models = append([]string{}, s.state.Probe.Models...)
+	return p
+}
+
+// SetProbeSetting 覆盖可用性检测配置。
+func (s *Store) SetProbeSetting(p ProbeSetting) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.Probe = normalizeProbe(p)
+	return s.saveLocked()
+}
+
+// Availability 返回全部可用性探测结果（按账号、模型排序）。
+func (s *Store) Availability() []Availability {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]Availability{}, s.state.Availability...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].AccountID != out[j].AccountID {
+			return out[i].AccountID < out[j].AccountID
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out
+}
+
+// RecordAvailability 写入一批探测结果：同一（账号 × 模型）只保留最新一条。
+func (s *Store) RecordAvailability(list []Availability) error {
+	if len(list) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	existing := map[string]int{}
+	for i, r := range s.state.Availability {
+		existing[r.AccountID+"\x00"+r.Model] = i
+	}
+	for _, r := range list {
+		key := r.AccountID + "\x00" + r.Model
+		if i, ok := existing[key]; ok {
+			s.state.Availability[i] = r
+			continue
+		}
+		existing[key] = len(s.state.Availability)
+		s.state.Availability = append(s.state.Availability, r)
+	}
+	if len(s.state.Availability) > maxAvailabilityEntries {
+		s.state.Availability = s.state.Availability[len(s.state.Availability)-maxAvailabilityEntries:]
+	}
+	return s.saveLocked()
+}
+
+// setDrainCursor 记录某档位当前正在耗尽的账号。
+func (s *Store) setDrainCursor(edition, accountID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.Routing.DrainCursor == nil {
+		s.state.Routing.DrainCursor = map[string]string{}
+	}
+	if s.state.Routing.DrainCursor[edition] == accountID {
+		return
+	}
+	s.state.Routing.DrainCursor[edition] = accountID
+	_ = s.saveLocked()
+}
+
+// MarkQuotaExhausted 标记账号额度用尽，使其停止接取请求。
+// resetAt 是预计恢复时刻（0 表示未知，等额度复查或手动恢复）。
+func (s *Store) MarkQuotaExhausted(id string, resetAt int64, message string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UnixMilli()
+	for i := range s.state.Accounts {
+		a := &s.state.Accounts[i]
+		if a.ID != id {
+			continue
+		}
+		if a.QuotaExhaustedAt == 0 {
+			a.QuotaExhaustedAt = now
+		}
+		a.QuotaResetAt = resetAt
+		if message != "" {
+			a.LastError = truncateRunes("额度用尽："+message, 200)
+		} else {
+			a.LastError = "额度用尽"
+		}
+		a.UpdatedAt = now
+		_ = s.saveLocked()
+		return
+	}
+}
+
+// ClearQuotaExhausted 清除额度用尽标记，让账号重新接取请求。
+func (s *Store) ClearQuotaExhausted(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Accounts {
+		a := &s.state.Accounts[i]
+		if a.ID != id {
+			continue
+		}
+		if a.QuotaExhaustedAt == 0 && a.QuotaResetAt == 0 {
+			return
+		}
+		a.QuotaExhaustedAt = 0
+		a.QuotaResetAt = 0
+		a.UpdatedAt = time.Now().UnixMilli()
+		_ = s.saveLocked()
+		return
+	}
+}
+
+/* ---------------- 账号选择（策略见 router.go） ---------------- */
 
 const (
 	cooldownMS     = 120 * 1000
 	authCooldownMS = 10 * 60 * 1000
 )
-
-var roundRobin = struct {
-	sync.Mutex
-	next map[string]int
-}{next: map[string]int{}}
-
-// PickAccount 在档位内选一个可用账号。
-// 规则：跳过禁用 / 冷却中 / 无凭证 / 桌面端专用（反代场景）；优先额度剩余比例最高，同级轮转。
-func (s *Store) PickAccount(edition string, forProxy bool) (Account, bool) {
-	s.mu.Lock()
-	candidates := make([]Account, 0, len(s.state.Accounts))
-	now := time.Now().UnixMilli()
-	for _, a := range s.state.Accounts {
-		if a.Edition != edition {
-			continue
-		}
-		if a.Status == "disabled" {
-			continue
-		}
-		if a.Status == "needs_relogin" && a.RefreshToken == "" && a.PAT == "" {
-			continue
-		}
-		if a.coolUntil > now {
-			continue
-		}
-		if forProxy && a.Group == "desktop" {
-			continue
-		}
-		if a.SecurityToken == "" && a.PAT == "" {
-			continue
-		}
-		candidates = append(candidates, a)
-	}
-	s.mu.Unlock()
-
-	if len(candidates) == 0 {
-		return Account{}, false
-	}
-
-	// 过期且无续期手段的账号排除
-	usable := candidates[:0:0]
-	for _, a := range candidates {
-		if a.TokenExpireAt == 0 || a.TokenExpireAt > now || a.RefreshToken != "" || a.PAT != "" {
-			usable = append(usable, a)
-		}
-	}
-	if len(usable) == 0 {
-		usable = candidates
-	}
-
-	// 额度用尽的排最后
-	notExhausted := make([]Account, 0, len(usable))
-	for _, a := range usable {
-		if a.Quota == nil || !a.Quota.IsQuotaExceeded {
-			notExhausted = append(notExhausted, a)
-		}
-	}
-	pool := usable
-	if len(notExhausted) > 0 {
-		pool = notExhausted
-	}
-
-	sort.SliceStable(pool, func(i, j int) bool {
-		si, sj := quotaScore(pool[i]), quotaScore(pool[j])
-		if si != sj {
-			return si > sj
-		}
-		return pool[i].LastUsedAt < pool[j].LastUsedAt
-	})
-
-	top := quotaScore(pool[0])
-	tier := make([]Account, 0, len(pool))
-	for _, a := range pool {
-		if quotaScore(a) == top {
-			tier = append(tier, a)
-		}
-	}
-
-	roundRobin.Lock()
-	idx := roundRobin.next[edition]
-	chosen := tier[idx%len(tier)]
-	roundRobin.next[edition] = (idx + 1) % len(tier)
-	roundRobin.Unlock()
-
-	return chosen, true
-}
-
-// quotaScore 返回账号额度剩余比例，用于排序。
-func quotaScore(a Account) float64 {
-	q := a.Quota
-	if q == nil || q.IsQuotaExceeded {
-		return 0
-	}
-	if q.ExpiresAt > 0 && q.ExpiresAt < time.Now().UnixMilli() {
-		return 0
-	}
-	if q.Remaining != nil && q.Total != nil && *q.Total > 0 {
-		return *q.Remaining / *q.Total
-	}
-	return 0
-}
 
 // MarkSuccess 清理失败标记与冷却。
 func (s *Store) MarkSuccess(id string) {

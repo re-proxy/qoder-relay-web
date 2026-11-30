@@ -107,6 +107,17 @@ func normalizeAlias(raw string) string {
 	return s
 }
 
+// canonicalModelName 把模型名收敛成可用性检测与选号共用的键。
+// 这里不展开别名：上游收到的就是请求里（去掉档位前缀后）的模型名，
+// 检测必须以同一个名字发出去，结果才能代表真实请求。
+func canonicalModelName(raw string) string {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "" {
+		return "auto"
+	}
+	return name
+}
+
 func lookupModelKey(raw string) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	if modelKeys[lower] {

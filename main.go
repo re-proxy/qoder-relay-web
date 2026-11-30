@@ -150,6 +150,7 @@ func main() {
 	}
 
 	app.startCheckinScheduler(app.root)
+	app.startPoolMaintenance(app.root)
 	app.syncProxy()
 
 	server := &http.Server{

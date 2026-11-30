@@ -496,3 +496,31 @@ footer code {
   * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
   .rise { animation: none; }
 }
+
+/* ---- 可用性矩阵 ---- */
+td.mxcell { text-align: center; padding: 7px 8px; }
+
+.mx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #0f1822;
+  color: #5d6d80;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: default;
+}
+
+.mx.ok { color: var(--lime-dim); border-color: #33502a; background: #16210f; }
+.mx.bad { color: var(--bad); border-color: #57352f; background: #1d1512; }
+
+label.field input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--lime);
+  align-self: flex-start;
+}

@@ -138,6 +138,7 @@ function fmtQuota(q) {
 
 function statusPill(acc) {
   if (acc.status === "disabled") return pill("已停用");
+  if (acc.quota_exhausted) return pill("额度用尽", "bad");
   if (acc.status === "needs_relogin") return pill("需重新登录", "bad");
   if (acc.cooling) return pill("冷却中", "warn");
   if (!acc.has_token && !acc.has_pat) return pill("无凭证", "bad");
@@ -363,6 +364,254 @@ function factsBlock(items, note) {
   return frag;
 }
 
+function accName(acc) {
+  return acc.label || acc.name || acc.email || acc.phone || acc.uid || "未命名";
+}
+
+function modeLabel(mode) {
+  return mode === "drain" ? "顺序耗尽" : "负载均衡";
+}
+
+// watchProbe 在检测进行中低压轮询状态，避免整页跳到顶部。
+function watchProbe() {
+  clearTimeout(watchProbe.timer);
+  let tries = 0;
+  const tick = async function () {
+    tries++;
+    try {
+      await load();
+    } catch (e) {
+      return;
+    }
+    const y = window.scrollY;
+    render();
+    window.scrollTo({ top: y });
+    if (S.data && S.data.probe_running && tries < 120) {
+      watchProbe.timer = setTimeout(tick, 4000);
+    }
+  };
+  watchProbe.timer = setTimeout(tick, 4000);
+}
+
+function numberField(labelText, value, min, max) {
+  const field = el("label", null, "field");
+  field.appendChild(el("span", labelText));
+  const input = el("input");
+  input.type = "number";
+  input.min = String(min);
+  input.max = String(max);
+  input.value = String(value);
+  field.appendChild(input);
+  return {
+    field: field,
+    value: function () {
+      const n = Number(input.value);
+      return isFinite(n) ? n : value;
+    }
+  };
+}
+
+function routingCard(data) {
+  const routing = data.routing || {};
+  const probe = data.probe || {};
+  const accounts = data.accounts || [];
+  const card = el("div", null, "card");
+
+  const head = el("div", null, "card-head");
+  head.appendChild(el("div", "选号策略", "card-title"));
+  head.appendChild(pill(modeLabel(routing.mode), routing.mode === "drain" ? "warn" : "ok"));
+  card.appendChild(head);
+  card.appendChild(el("p", "负载均衡：按并发与剩余额度把请求摊到整个账号池。顺序耗尽：固定使用一个账号，额度用尽后自动换下一个，依次类推。两种模式都会让额度用尽的账号停止接单。", "hint"));
+
+  const modeRow = el("div", null, "row mt");
+  [["balance", "负载均衡"], ["drain", "顺序耗尽"]].forEach(function (item) {
+    const active = (routing.mode || "balance") === item[0];
+    modeRow.appendChild(button(item[1], function () {
+      guard(async function () {
+        await api("/admin/routing", { mode: item[0] });
+        await load();
+        render();
+        notice("已切换到「" + item[1] + "」");
+      });
+    }, active ? "primary" : "ghost"));
+  });
+  card.appendChild(modeRow);
+
+  if ((routing.mode || "balance") === "drain") {
+    const names = {};
+    accounts.forEach(function (a) { names[a.id] = accName(a); });
+    const cursors = routing.drain_cursor || {};
+    const bits = [];
+    ["domestic", "international"].forEach(function (ed) {
+      if (cursors[ed]) bits.push((EDITION_LABEL[ed] || ed) + " → " + (names[cursors[ed]] || "账号已删除"));
+    });
+    card.appendChild(el("p", bits.length ? "当前正在耗尽：" + bits.join(" · ") : "还没有占用账号，下一个请求会自动占用最早上架的账号。", "hint"));
+  }
+
+  const guardRow = el("div", null, "row mt");
+  guardRow.appendChild(el("span", "额度守卫", "hint"));
+  guardRow.appendChild(button(routing.quota_guard ? "已开启" : "已关闭", function () {
+    guard(async function () {
+      await api("/admin/routing", { quota_guard: !routing.quota_guard });
+      await load();
+      render();
+      notice(routing.quota_guard ? "额度守卫已关闭" : "额度守卫已开启");
+    });
+  }, routing.quota_guard ? "primary" : "ghost"));
+  guardRow.appendChild(el("span", routing.quota_guard ? "额度清零的账号会停止接取请求" : "额度清零的账号仍可能接到请求", "hint"));
+  card.appendChild(guardRow);
+
+  const sub = el("div", null, "card-head mt-lg");
+  sub.appendChild(el("div", "逐账号逐模型可用性检测", "card-title"));
+  sub.appendChild(pill(probe.enabled ? "自动检测开启" : "自动检测关闭", probe.enabled ? "ok" : ""));
+  card.appendChild(sub);
+
+  const grid = el("div", null, "grid-2");
+  const refresh = numberField("额度巡检间隔（分钟，0 关闭）", routing.quota_refresh_min === undefined ? 15 : routing.quota_refresh_min, 0, 1440);
+  grid.appendChild(refresh.field);
+  const interval = numberField("检测间隔（分钟）", probe.interval_min || 30, 5, 1440);
+  grid.appendChild(interval.field);
+  const conc = numberField("检测并发", probe.concurrency || 3, 1, 8);
+  grid.appendChild(conc.field);
+
+  const modelsField = el("label", null, "field");
+  modelsField.appendChild(el("span", "只测这些模型（逗号分隔，留空=目录前 12 个）"));
+  const modelsInput = el("input");
+  modelsInput.placeholder = "例如 dfmodel, gmodel";
+  modelsInput.value = (probe.models || []).join(", ");
+  modelsField.appendChild(modelsInput);
+  grid.appendChild(modelsField);
+
+  const cloudField = el("label", null, "field");
+  cloudField.appendChild(el("span", "包含 PAT / Cloud 账号（每次会新建会话）"));
+  const cloudBox = el("input");
+  cloudBox.type = "checkbox";
+  cloudBox.checked = !!probe.cloud;
+  cloudField.appendChild(cloudBox);
+  grid.appendChild(cloudField);
+
+  card.appendChild(grid);
+
+  const row = el("div", null, "row mt-lg");
+  row.appendChild(button(probe.enabled ? "关闭自动检测" : "开启自动检测", function () {
+    guard(async function () {
+      await api("/admin/probe", { enabled: !probe.enabled });
+      await load();
+      render();
+      notice(probe.enabled ? "自动检测已关闭" : "自动检测已开启");
+    });
+  }, probe.enabled ? "" : "primary"));
+  row.appendChild(button("保存检测配置", function () {
+    guard(async function () {
+      await api("/admin/routing", { quota_refresh_min: refresh.value() });
+      await api("/admin/probe", {
+        interval_min: interval.value(),
+        concurrency: conc.value(),
+        models: modelsInput.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
+        cloud: cloudBox.checked
+      });
+      await load();
+      render();
+      notice("检测配置已保存");
+    });
+  }, "ghost"));
+
+  const run = button(data.probe_running ? "检测进行中…" : "立即检测全部", function () {
+    guard(async function () {
+      await api("/admin/probe", { run: true });
+      notice("已开始检测，结果会自动刷新");
+      watchProbe();
+    });
+  }, "primary");
+  run.disabled = !!data.probe_running;
+  row.appendChild(run);
+  card.appendChild(row);
+  return card;
+}
+
+function availabilityCard(data) {
+  const records = data.availability || [];
+  const accounts = data.accounts || [];
+  const models = data.models || [];
+  const card = el("div", null, "card");
+
+  const head = el("div", null, "card-head");
+  head.appendChild(el("div", "可用性矩阵", "card-title"));
+  const okCount = records.filter(function (r) { return r.ok; }).length;
+  head.appendChild(pill(records.length ? okCount + "/" + records.length + " 可用" : "尚无结果", records.length ? (okCount ? "ok" : "bad") : ""));
+  card.appendChild(head);
+  card.appendChild(el("p", "每格是一次（账号 × 模型）最小请求的结果；超过 3 小时的结果不再影响选号。鼠标悬停可看延迟与错误。", "hint"));
+
+  if (!records.length) {
+    card.appendChild(el("p", "还没有检测结果：点上方「立即检测全部」，或点账号行里的「检测」只测一个账号。", "hint"));
+    return card;
+  }
+
+  const keyOf = function (s) { return String(s || "").trim().toLowerCase(); };
+  const index = {};
+  records.forEach(function (r) { index[r.account_id + "\u0000" + keyOf(r.model)] = r; });
+
+  const cols = [];
+  const seen = {};
+  models.forEach(function (m) {
+    if (!m.id || seen[keyOf(m.id)]) return;
+    seen[keyOf(m.id)] = true;
+    cols.push({ id: keyOf(m.id), label: m.display_name || m.id });
+  });
+  records.forEach(function (r) {
+    if (seen[keyOf(r.model)]) return;
+    seen[keyOf(r.model)] = true;
+    cols.push({ id: keyOf(r.model), label: r.model });
+  });
+  const used = cols.filter(function (c) {
+    return records.some(function (r) { return keyOf(r.model) === c.id; });
+  });
+  const rows = accounts.filter(function (a) {
+    return records.some(function (r) { return r.account_id === a.id; });
+  });
+
+  const table = el("table");
+  const thead = el("thead");
+  const hr = el("tr");
+  hr.appendChild(el("th", "账号"));
+  used.forEach(function (c) { hr.appendChild(el("th", c.label)); });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+
+  const tbody = el("tbody");
+  rows.forEach(function (acc) {
+    const tr = el("tr");
+    const nameCell = el("td", accName(acc));
+    tr.appendChild(nameCell);
+    used.forEach(function (c) {
+      const r = index[acc.id + "\u0000" + c.id];
+      const td = el("td", null, "mxcell");
+      const mark = el("span", r ? (r.ok ? "✓" : "✗") : "·", "mx " + (r ? (r.ok ? "ok" : "bad") : "na"));
+      if (r) {
+        const bits = [];
+        if (r.latency_ms) bits.push(r.latency_ms + " ms");
+        if (r.error) bits.push(r.error);
+        if (r.at) bits.push(fmtTime(r.at));
+        mark.title = bits.join(" · ");
+      } else {
+        mark.title = "未检测";
+      }
+      td.appendChild(mark);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+
+  const scroll = el("div", null, "scroll");
+  scroll.appendChild(table);
+  card.appendChild(scroll);
+
+  const last = records.reduce(function (max, r) { return Math.max(max, r.at || 0); }, 0);
+  card.appendChild(el("p", "最近一次检测：" + fmtTime(last) + "。", "factNote"));
+  return card;
+}
+
 function accountsPage() {
   const wrap = el("div");
   const data = S.data || {};
@@ -374,12 +623,19 @@ function accountsPage() {
     button("刷新", function () { refresh(); }, "ghost")
   ]));
 
+  wrap.appendChild(routingCard(data));
+
+  const ready = accounts.filter(function (a) {
+    return a.status !== "disabled" && (a.has_token || a.has_pat) && !a.cooling && !a.quota_exhausted;
+  }).length;
+  const exhausted = accounts.filter(function (a) { return a.quota_exhausted; }).length;
+
   wrap.appendChild(factsBlock([
     { label: "国内版账号", value: fmtNum(counts.domestic || 0) },
     { label: "国际版账号", value: fmtNum(counts.international || 0) },
-    { label: "国内可反代", value: fmtNum(counts.proxy_domestic || 0), kind: counts.proxy_domestic ? "green" : "" },
-    { label: "国际可反代", value: fmtNum(counts.proxy_international || 0), kind: counts.proxy_international ? "green" : "" }
-  ], "「可反代」表示账号有登录态且未被标记为桌面端专用或已停用。"));
+    { label: "当前可接单", value: fmtNum(ready), kind: ready ? "green" : "" },
+    { label: "额度用尽", value: fmtNum(exhausted), kind: exhausted ? "warn" : "" }
+  ], "「可接单」= 有登录态、未停用、未冷却、额度未清零。额度用尽的账号在额度守卫下不再接取请求。"));
 
   if (!accounts.length) {
     wrap.appendChild(emptyBlock(
@@ -402,7 +658,7 @@ function accountsPage() {
     const tr = el("tr");
 
     const nameCell = el("td");
-    nameCell.appendChild(el("div", acc.label || acc.name || acc.email || acc.uid || "未命名"));
+    nameCell.appendChild(el("div", accName(acc)));
     const sub = el("div", null, "hint");
     const bits = [];
     if (acc.email) bits.push(acc.email);
@@ -432,6 +688,11 @@ function accountsPage() {
       p.textContent = acc.plan.plan_tier_name + (acc.plan.end_date ? " · " + fmtDate(acc.plan.end_date) : "");
       quotaCell.appendChild(p);
     }
+    if (acc.quota_exhausted) {
+      quotaCell.appendChild(el("div", "已停止接单" + (acc.quota_reset_at ? " · 预计 " + fmtDate(acc.quota_reset_at) + " 恢复" : ""), "hint"));
+    } else if (acc.quota_checked_at) {
+      quotaCell.appendChild(el("div", "更新于 " + fmtTime(acc.quota_checked_at), "hint"));
+    }
     tr.appendChild(quotaCell);
 
     tr.appendChild(el("td", checkinText(acc)));
@@ -440,12 +701,31 @@ function accountsPage() {
     const actions = el("td", null, "actions");
     const group = el("div", null, "row end");
 
+    if (acc.quota_exhausted) {
+      group.appendChild(button("恢复接单", function () {
+        guard(async function () {
+          await api("/admin/account", { id: acc.id, action: "clear_quota" });
+          await load();
+          render();
+          notice("已恢复 " + accName(acc) + " 接单");
+        });
+      }, "tiny"));
+    }
+
+    group.appendChild(button("检测", function () {
+      guard(async function () {
+        await api("/admin/probe", { run: true, account_id: acc.id });
+        notice("已开始检测 " + accName(acc) + "，结果会自动刷新");
+        watchProbe();
+      });
+    }, "tiny ghost"));
+
     group.appendChild(button("刷新额度", function () {
       guard(async function () {
         await api("/admin/account/credit", { id: acc.id });
         await load();
         render();
-        notice("已刷新 " + (acc.label || acc.name || acc.uid));
+        notice("已刷新 " + accName(acc));
       });
     }, "tiny"));
 
@@ -476,7 +756,7 @@ function accountsPage() {
     }, "tiny ghost"));
 
     group.appendChild(button("删除", function () {
-      if (!confirm("删除账号 " + (acc.label || acc.name || acc.uid) + "？此操作不可撤销。")) return;
+      if (!confirm("删除账号 " + accName(acc) + "？此操作不可撤销。")) return;
       guard(async function () {
         await api("/admin/account", { id: acc.id, action: "delete" });
         await load();
@@ -494,6 +774,7 @@ function accountsPage() {
   const scroll = el("div", null, "scroll");
   scroll.appendChild(table);
   wrap.appendChild(scroll);
+  wrap.appendChild(availabilityCard(data));
   return wrap;
 }
 

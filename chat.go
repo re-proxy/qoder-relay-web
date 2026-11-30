@@ -72,6 +72,8 @@ type ChatRequest struct {
 	ImageURLs       []string
 	WorkspaceRoot   string
 	Timeout         time.Duration
+	// MaxTokens 显式限制输出长度（可用性检测用极小值）；0 表示沿用模板默认值。
+	MaxTokens int64
 }
 
 // normalizeModelKey 把模型名收敛到上游 key。
@@ -419,6 +421,10 @@ func buildLegacyRequest(req ChatRequest) map[string]any {
 		if cur, ok := numberAny(params["max_tokens"]); !ok || int64(cur) < maxTokensForEffort(effort) {
 			params["max_tokens"] = maxTokensForEffort(effort)
 		}
+	}
+	// 探测请求需要极小的输出，覆盖 effort 推导出的上限。
+	if req.MaxTokens > 0 {
+		obj(body["parameters"])["max_tokens"] = req.MaxTokens
 	}
 
 	body["messages"] = legacyMessages(req.Messages)

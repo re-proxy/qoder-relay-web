@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +48,12 @@ type App struct {
 	adminSessions map[string]time.Time
 	loginGate     chan struct{}
 	inFlight      map[string]int
+
+	// 账号池维护：检测与额度巡检的运行标志和上次执行时间。
+	probing          atomic.Bool
+	quotaRefreshing  atomic.Bool
+	lastQuotaRefresh time.Time
+	lastProbe        time.Time
 
 	proxyMu   sync.Mutex
 	proxyStop map[string]context.CancelFunc
@@ -194,32 +201,36 @@ func (a *App) clearSession(w http.ResponseWriter, r *http.Request) {
 // publicAccount 是返回给管理页的账号视图（不含完整凭证）。
 func publicAccount(a Account) map[string]any {
 	view := map[string]any{
-		"id":               a.ID,
-		"edition":          a.Edition,
-		"label":            a.Label,
-		"name":             a.Name,
-		"email":            a.Email,
-		"phone":            a.Phone,
-		"avatar_url":       a.AvatarURL,
-		"uid":              a.UID,
-		"user_type":        a.UserType,
-		"group":            a.Group,
-		"status":           a.Status,
-		"last_error":       a.LastError,
-		"last_used_at":     a.LastUsedAt,
-		"created_at":       a.CreatedAt,
-		"updated_at":       a.UpdatedAt,
-		"auth_source":      a.AuthSource,
-		"token_expire_at":  a.TokenExpireAt,
-		"checkin_day":      a.CheckinDay,
-		"checkin_result":   a.CheckinResult,
-		"checkin_retry_at": a.CheckinAt,
-		"checkin_off":      a.CheckinOff,
-		"has_token":        a.SecurityToken != "",
-		"has_refresh":      a.RefreshToken != "",
-		"has_pat":          a.PAT != "",
-		"token_mask":       maskToken(a.SecurityToken, a.PAT),
-		"cooling":          a.coolUntil > time.Now().UnixMilli(),
+		"id":                 a.ID,
+		"edition":            a.Edition,
+		"label":              a.Label,
+		"name":               a.Name,
+		"email":              a.Email,
+		"phone":              a.Phone,
+		"avatar_url":         a.AvatarURL,
+		"uid":                a.UID,
+		"user_type":          a.UserType,
+		"group":              a.Group,
+		"status":             a.Status,
+		"last_error":         a.LastError,
+		"last_used_at":       a.LastUsedAt,
+		"created_at":         a.CreatedAt,
+		"updated_at":         a.UpdatedAt,
+		"auth_source":        a.AuthSource,
+		"token_expire_at":    a.TokenExpireAt,
+		"checkin_day":        a.CheckinDay,
+		"checkin_result":     a.CheckinResult,
+		"checkin_retry_at":   a.CheckinAt,
+		"checkin_off":        a.CheckinOff,
+		"has_token":          a.SecurityToken != "",
+		"has_refresh":        a.RefreshToken != "",
+		"has_pat":            a.PAT != "",
+		"token_mask":         maskToken(a.SecurityToken, a.PAT),
+		"cooling":            a.coolUntil > time.Now().UnixMilli(),
+		"quota_checked_at":   a.QuotaCheckedAt,
+		"quota_exhausted":    a.QuotaExhaustedAt > 0,
+		"quota_exhausted_at": a.QuotaExhaustedAt,
+		"quota_reset_at":     a.QuotaResetAt,
 	}
 	if a.Plan != nil {
 		view["plan"] = a.Plan
@@ -316,6 +327,10 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		a.adminModelsRefresh(w, r)
 	case path == "/admin/proxy" && r.Method == http.MethodPost:
 		a.adminProxy(w, r)
+	case path == "/admin/routing" && r.Method == http.MethodPost:
+		a.adminRouting(w, r)
+	case path == "/admin/probe" && r.Method == http.MethodPost:
+		a.adminProbe(w, r)
 	case path == "/admin/usage/clear" && r.Method == http.MethodPost:
 		a.adminUsageClear(w, r)
 	default:
@@ -384,6 +399,10 @@ func (a *App) adminState(w http.ResponseWriter, r *http.Request) {
 		"version":         a.cfg.Version,
 		"account_groups":  accountGroups,
 		"editions":        editionOptions(),
+		"routing":         a.store.Routing(),
+		"probe":           a.store.ProbeSetting(),
+		"probe_running":   a.probeRunning(),
+		"availability":    a.store.Availability(),
 	})
 }
 
@@ -439,6 +458,12 @@ func (a *App) adminAccount(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusInternalServerError, "storage_write_failed")
 			return
 		}
+	case "clear_quota":
+		if _, ok := a.store.Account(body.ID); !ok {
+			fail(w, http.StatusNotFound, "account_not_found")
+			return
+		}
+		a.store.ClearQuotaExhausted(body.ID)
 	case "delete":
 		ok, err := a.store.RemoveAccount(body.ID)
 		if err != nil {
@@ -604,14 +629,13 @@ func (a *App) adminCredit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plan, planErr := GetUserPlan(r.Context(), ed, acc)
-	updated, _, _ := a.store.UpdateAccount(acc.ID, func(x *Account) {
-		if usage.Quota != nil {
-			x.Quota = usage.Quota
-		}
-		if planErr == nil && plan.PlanTierName != "" {
+	a.applyQuotaResult(acc.ID, usage)
+	if planErr == nil && plan.PlanTierName != "" {
+		_, _, _ = a.store.UpdateAccount(acc.ID, func(x *Account) {
 			x.Plan = &Plan{UserType: plan.UserType, PlanTierName: plan.PlanTierName, EndDate: plan.EndDate}
-		}
-	})
+		})
+	}
+	updated, _ := a.store.Account(acc.ID)
 	payload := map[string]any{"ok": true, "usage": usage, "account": publicAccount(updated)}
 	if planErr == nil {
 		payload["plan"] = plan
@@ -783,7 +807,7 @@ func (a *App) adminModel(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) adminModelsRefresh(w http.ResponseWriter, r *http.Request) {
 	edition, _ := a.resolveEdition(r, map[string]any{})
-	acc, ok := a.store.PickAccount(edition, false)
+	acc, ok := a.store.PickAccount(edition, PickOptions{NoPersist: true})
 	if !ok {
 		fail(w, http.StatusServiceUnavailable, "no_enabled_account")
 		return
@@ -830,6 +854,88 @@ func (a *App) adminProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	a.syncProxy()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "proxy": cfg, "running": a.proxyRunning()})
+}
+
+/* ---------------- 选号策略 / 可用性检测 ---------------- */
+
+// adminRouting 修改选号策略（支持局部更新）。
+func (a *App) adminRouting(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode            *string `json:"mode"`
+		QuotaGuard      *bool   `json:"quota_guard"`
+		QuotaRefreshMin *int    `json:"quota_refresh_min"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		fail(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	cfg := a.store.Routing()
+	if body.Mode != nil {
+		if *body.Mode != modeBalance && *body.Mode != modeDrain {
+			fail(w, http.StatusBadRequest, "invalid_mode")
+			return
+		}
+		cfg.Mode = *body.Mode
+	}
+	if body.QuotaGuard != nil {
+		cfg.QuotaGuard = *body.QuotaGuard
+	}
+	if body.QuotaRefreshMin != nil {
+		cfg.QuotaRefresh = *body.QuotaRefreshMin
+	}
+	if err := a.store.SetRouting(cfg); err != nil {
+		fail(w, http.StatusInternalServerError, "storage_write_failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "routing": a.store.Routing()})
+}
+
+// adminProbe 保存可用性检测配置，并可选立刻跑一轮（run=true）。
+func (a *App) adminProbe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled     *bool     `json:"enabled"`
+		IntervalMin *int      `json:"interval_min"`
+		Models      *[]string `json:"models"`
+		Concurrency *int      `json:"concurrency"`
+		Cloud       *bool     `json:"cloud"`
+		Run         bool      `json:"run"`
+		AccountID   string    `json:"account_id"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		fail(w, http.StatusBadRequest, "invalid_json")
+		return
+	}
+	cfg := a.store.ProbeSetting()
+	if body.Enabled != nil {
+		cfg.Enabled = *body.Enabled
+	}
+	if body.IntervalMin != nil {
+		cfg.IntervalMin = *body.IntervalMin
+	}
+	if body.Models != nil {
+		cfg.Models = *body.Models
+	}
+	if body.Concurrency != nil {
+		cfg.Concurrency = *body.Concurrency
+	}
+	if body.Cloud != nil {
+		cfg.Cloud = *body.Cloud
+	}
+	if err := a.store.SetProbeSetting(cfg); err != nil {
+		fail(w, http.StatusInternalServerError, "storage_write_failed")
+		return
+	}
+	started := false
+	if body.Run {
+		started = !a.probing.Load()
+		go a.runProbeAll(a.root, body.AccountID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"probe":   a.store.ProbeSetting(),
+		"started": started,
+		"running": a.probing.Load(),
+	})
 }
 
 func (a *App) adminUsageClear(w http.ResponseWriter, r *http.Request) {
