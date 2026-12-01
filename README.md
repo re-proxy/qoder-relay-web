@@ -55,7 +55,7 @@ docker run -d --name qoder-relay-web \
 打开 `http://主机:8317`，用管理密码登录。
 
 只想部署、不需要仓库其余部分时，用 `deploy/` 目录（稀疏检出约 5 KB，含 compose、
-`.env.example` 与部署说明）：
+`.env.example` 与部署说明）。这条路只用 Docker Hub，服务器不需要访问 GitHub，也不需要本地构建：
 
 ```bash
 git clone --filter=blob:none --sparse https://github.com/re-proxy/qoder-relay-web.git

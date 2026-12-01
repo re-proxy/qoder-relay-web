@@ -1,6 +1,7 @@
 # 快速部署
 
-只需要这个目录，不需要仓库其余部分。
+只需要这个目录和 Docker Hub，不需要仓库其余部分，也不需要本地构建——镜像由 GitHub Actions
+在每次 push 到 `main` 时构建并推送到 `painwind/qoder-relay-web`，服务器能访问 Docker Hub 即可。
 
 ```sh
 # 1. 只取部署目录（稀疏检出，约 5 KB）
