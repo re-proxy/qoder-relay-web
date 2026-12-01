@@ -107,8 +107,20 @@ RELAY_DATA_DIR=./data \
 
 ### 网络受限 / 镜像加速
 
+如果连 `docker compose pull` 都报 `production.cloudfront.docker.com` 解析失败，说明到 Docker Hub
+的 blob CDN 不通。先用镜像站把镜像拉下来、打回原名，再启动（不需要构建）：
+
+```bash
+docker pull dockerproxy.net/painwind/qoder-relay-web:latest
+docker tag  dockerproxy.net/painwind/qoder-relay-web:latest painwind/qoder-relay-web:latest
+docker compose up -d --no-build
+```
+
+`dockerproxy.net`、`docker.m.daocloud.io`、`docker.1ms.run` 等都可以试，哪个能拉用哪个；
+也可以用 `QODER_IMAGE=<镜像站>/painwind/qoder-relay-web:latest` 直接改 compose 用的镜像名。
+
 本地构建会拉 `golang:1.25-alpine`（约 300MB）和 `alpine:3.20`。如果构建机解析不了 Docker Hub
-的 CDN（`production.cloudfront.docker.com`）或下载很慢，有两种选择：
+的 CDN 或下载很慢，有两种选择：
 
 1. **不构建**，直接用已发布镜像（约 7MB，见上文 `docker compose pull`）。
 2. **换基础镜像**，无需改 Dockerfile，在仓库根目录的 `.env` 里指定可用镜像站：
@@ -134,6 +146,7 @@ RELAY_DATA_DIR=./data \
 | `RELAY_CHECKIN_HOUR` | `8` | 签到小时（0–23） |
 | `RELAY_CHECKIN_MINUTE` | `30` | 签到分钟（0–59） |
 | `RELAY_SECURE_COOKIE` | `false` | 反代到 HTTPS 后设为 `true`，让管理 cookie 带 Secure |
+| `QODER_IMAGE` | `painwind/qoder-relay-web:latest` | compose 使用的镜像名，可指向镜像站 |
 | `TZ` | `Asia/Shanghai` | 时区，影响签到与日志时间 |
 
 机器身份相关（仅国际版签到需要，通常留空）：`QODER_MACHINE_TOKEN`、`QODER_MACHINE_TYPE`、`QODER_MACHINE_CODE`。
