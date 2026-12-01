@@ -29,11 +29,6 @@ const (
 	// availabilityFreshMS 是可用性结果的保鲜期，过期结果不再影响选号。
 	availabilityFreshMS = int64(3 * 60 * 60 * 1000)
 
-	// probeMinIntervalMin / defaultProbeIntervalMin / maxProbeConcurrency 收敛检测配置。
-	probeMinIntervalMin     = 5
-	defaultProbeIntervalMin = 30
-	maxProbeConcurrency     = 8
-
 	// 选号时对（账号 × 模型）的三档评价。
 	availabilityBad     = 0
 	availabilityUnknown = 1

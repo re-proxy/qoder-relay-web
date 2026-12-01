@@ -413,7 +413,6 @@ function numberField(labelText, value, min, max) {
 
 function routingCard(data) {
   const routing = data.routing || {};
-  const probe = data.probe || {};
   const accounts = data.accounts || [];
   const card = el("div", null, "card");
 
@@ -461,71 +460,23 @@ function routingCard(data) {
   guardRow.appendChild(el("span", routing.quota_guard ? "额度清零的账号会停止接取请求" : "额度清零的账号仍可能接到请求", "hint"));
   card.appendChild(guardRow);
 
-  const sub = el("div", null, "card-head mt-lg");
-  sub.appendChild(el("div", "逐账号逐模型可用性检测", "card-title"));
-  sub.appendChild(pill(probe.enabled ? "自动检测开启" : "自动检测关闭", probe.enabled ? "ok" : ""));
-  card.appendChild(sub);
-
-  const grid = el("div", null, "grid-2");
+  const grid = el("div", null, "grid-2 mt-lg");
   const refresh = numberField("额度巡检间隔（分钟，0 关闭）", routing.quota_refresh_min === undefined ? 15 : routing.quota_refresh_min, 0, 1440);
   grid.appendChild(refresh.field);
-  const interval = numberField("检测间隔（分钟）", probe.interval_min || 30, 5, 1440);
-  grid.appendChild(interval.field);
-  const conc = numberField("检测并发", probe.concurrency || 3, 1, 8);
-  grid.appendChild(conc.field);
-
-  const modelsField = el("label", null, "field");
-  modelsField.appendChild(el("span", "只测这些模型（逗号分隔，留空=目录前 12 个）"));
-  const modelsInput = el("input");
-  modelsInput.placeholder = "例如 dfmodel, gmodel";
-  modelsInput.value = (probe.models || []).join(", ");
-  modelsField.appendChild(modelsInput);
-  grid.appendChild(modelsField);
-
-  const cloudField = el("label", null, "field");
-  cloudField.appendChild(el("span", "包含 PAT / Cloud 账号（每次会新建会话）"));
-  const cloudBox = el("input");
-  cloudBox.type = "checkbox";
-  cloudBox.checked = !!probe.cloud;
-  cloudField.appendChild(cloudBox);
-  grid.appendChild(cloudField);
-
   card.appendChild(grid);
 
-  const row = el("div", null, "row mt-lg");
-  row.appendChild(button(probe.enabled ? "关闭自动检测" : "开启自动检测", function () {
-    guard(async function () {
-      await api("/admin/probe", { enabled: !probe.enabled });
-      await load();
-      render();
-      notice(probe.enabled ? "自动检测已关闭" : "自动检测已开启");
-    });
-  }, probe.enabled ? "" : "primary"));
-  row.appendChild(button("保存检测配置", function () {
+  const row = el("div", null, "row mt");
+  row.appendChild(button("保存额度巡检", function () {
     guard(async function () {
       await api("/admin/routing", { quota_refresh_min: refresh.value() });
-      await api("/admin/probe", {
-        interval_min: interval.value(),
-        concurrency: conc.value(),
-        models: modelsInput.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean),
-        cloud: cloudBox.checked
-      });
       await load();
       render();
-      notice("检测配置已保存");
+      notice("额度巡检间隔已保存");
     });
   }, "ghost"));
-
-  const run = button(data.probe_running ? "检测进行中…" : "立即检测全部", function () {
-    guard(async function () {
-      await api("/admin/probe", { run: true });
-      notice("已开始检测，结果会自动刷新");
-      watchProbe();
-    });
-  }, "primary");
-  run.disabled = !!data.probe_running;
-  row.appendChild(run);
   card.appendChild(row);
+
+  card.appendChild(el("p", "可用性检测是手动检修动作：到「模型」页按模型检查所有账号，或在账号行检查单个账号。每次会真实发一条 max_tokens=16 的请求，不做定时扫描。", "factNote"));
   return card;
 }
 
@@ -540,10 +491,10 @@ function availabilityCard(data) {
   const okCount = records.filter(function (r) { return r.ok; }).length;
   head.appendChild(pill(records.length ? okCount + "/" + records.length + " 可用" : "尚无结果", records.length ? (okCount ? "ok" : "bad") : ""));
   card.appendChild(head);
-  card.appendChild(el("p", "每格是一次（账号 × 模型）最小请求的结果；超过 3 小时的结果不再影响选号。鼠标悬停可看延迟与错误。", "hint"));
+  card.appendChild(el("p", "每格是一次（账号 × 模型）手动检修的结果；超过 3 小时的结果不再影响选号。鼠标悬停可看延迟与错误。", "hint"));
 
   if (!records.length) {
-    card.appendChild(el("p", "还没有检测结果：点上方「立即检测全部」，或点账号行里的「检测」只测一个账号。", "hint"));
+    card.appendChild(el("p", "还没有检测结果：到「模型」页对某个模型点「检测」，或在账号行点「检测」。", "hint"));
     return card;
   }
 
@@ -712,9 +663,9 @@ function accountsPage() {
       }, "tiny"));
     }
 
-    group.appendChild(button("检测", function () {
+    group.appendChild(button("检测账号", function () {
       guard(async function () {
-        await api("/admin/probe", { run: true, account_id: acc.id });
+        await api("/admin/probe", { account_id: acc.id });
         notice("已开始检测 " + accName(acc) + "，结果会自动刷新");
         watchProbe();
       });
@@ -829,7 +780,7 @@ function modelsPage() {
   const wrap = el("div");
   const models = (S.data && S.data.models) || [];
 
-  wrap.appendChild(pageHead("模型目录", "默认提供 auto 与 lite；上游目录会缓存 10 分钟，可用别名覆盖展示名。", [
+  wrap.appendChild(pageHead("模型目录", "默认提供 auto 与 lite；上游目录会缓存 10 分钟，可用别名覆盖展示名。可用性检测按模型手动触发。", [
     button("重新拉取", function () {
       guard(async function () {
         await api("/admin/models/refresh", {});
@@ -853,9 +804,18 @@ function modelsPage() {
   const table = el("table");
   const thead = el("thead");
   const hr = el("tr");
-  ["模型 Key", "展示名", "来源", "推理", "操作"].forEach(function (t) { hr.appendChild(el("th", t)); });
+  ["模型 Key", "展示名", "来源", "推理", "可用性", "操作"].forEach(function (t) { hr.appendChild(el("th", t)); });
   thead.appendChild(hr);
   table.appendChild(thead);
+
+  const records = (S.data && S.data.availability) || [];
+  const byModel = {};
+  records.forEach(function (r) {
+    const key = String(r.model || "").trim().toLowerCase();
+    (byModel[key] = byModel[key] || []).push(r);
+  });
+  const accNames = {};
+  ((S.data && S.data.accounts) || []).forEach(function (a) { accNames[a.id] = accName(a); });
 
   const tbody = el("tbody");
   models.forEach(function (m) {
@@ -875,8 +835,34 @@ function modelsPage() {
     reasoning.appendChild(pill(m.is_reasoning ? "是" : "否", m.is_reasoning ? "ok" : ""));
     tr.appendChild(reasoning);
 
+    const availCell = el("td");
+    const recs = byModel[String(m.id || "").trim().toLowerCase()] || [];
+    if (!recs.length) {
+      availCell.appendChild(pill("未检测"));
+    } else {
+      const ok = recs.filter(function (r) { return r.ok; }).length;
+      const kind = ok === recs.length ? "ok" : (ok ? "warn" : "bad");
+      const mark = pill(ok + "/" + recs.length, kind);
+      const bad = recs.filter(function (r) { return !r.ok; });
+      if (bad.length) {
+        mark.title = bad.map(function (r) {
+          return (accNames[r.account_id] || r.account_id) + "：" + (r.error || "失败");
+        }).join("\n");
+      }
+      availCell.appendChild(mark);
+    }
+    tr.appendChild(availCell);
+
     const actions = el("td", null, "actions");
     const group = el("div", null, "row end");
+
+    group.appendChild(button("检测", function () {
+      guard(async function () {
+        await api("/admin/probe", { model: m.id });
+        notice("已开始检测 " + m.id + "（所有账号），结果会自动刷新");
+        watchProbe();
+      });
+    }, "tiny"));
 
     group.appendChild(button("设别名", function () {
       const alias = prompt("展示名（留空表示清除）", m.display_name || "");

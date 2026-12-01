@@ -10,37 +10,49 @@ import (
 )
 
 /*
-逐账号逐模型可用性检测 + 额度巡检。
+逐账号逐模型可用性检测（手动检修）+ 额度巡检（自动）。
 
-检测：对每个账号、每个模型发一条极小的请求（max_tokens=16 的 "ping"），记录是否可用、
-延迟与错误。结果按（账号 × 模型）落盘，既供管理页展示矩阵，也参与选号（见 router.go）。
+检测会对被检查的账号真正发一条极小的请求（max_tokens=16 的 "ping"），因此只由管理页
+手动触发，不做任何定时扫描：可以在「模型」页按模型检查所有账号，也可以在账号行检查
+单个账号。结果按（账号 × 模型）落盘，账号页矩阵与模型页汇总都来自它；3 小时内的结果
+还会作为选号的软优先级（已知可用 > 未检测 > 已知不可用），过期后自然失效。
 
-额度巡检：定期查一次每个账号的额度，把「可用额度已清零」的账号标记为停止接取请求，
-额度恢复（下一个计费周期或手动清理）后自动恢复。
-
-两条循环都由 startPoolMaintenance 驱动，间隔取自管理页配置。
+额度巡检与检测不同：它只查额度元数据，不产生推理 token，用于把「可用额度已清零」的
+账号及时标记为停止接取请求。
 */
 
 const (
+	// probeModelLimit 是单个账号一次检测覆盖的模型数量上限（取模型目录前 N 个）。
 	probeModelLimit = 12
-	probeTimeout    = 40 * time.Second
-	probeMaxTokens  = 16
+	// probeTaskCap 是单次手动检测的任务上限，避免误触发大规模消耗。
+	probeTaskCap = 200
+	// probeConcurrency 是检测并发数。
+	probeConcurrency = 3
+	probeTimeout     = 40 * time.Second
+	probeMaxTokens   = 16
 	// quotaExhaustedPrefix 是额度用尽时写入账号的错误前缀，便于恢复时精确清理。
 	quotaExhaustedPrefix = "额度用尽"
 )
 
+// probeTask 是一次待执行的（账号 × 模型）检测。
+type probeTask struct {
+	account Account
+	model   string
+}
+
 // probeRunning 报告是否有检测正在执行。
 func (a *App) probeRunning() bool { return a.probing.Load() }
 
-// probeModelsFor 决定某个档位这一轮要检测哪些模型。
-func (a *App) probeModelsFor(ctx context.Context, edition string, cfg ProbeSetting) []string {
-	if len(cfg.Models) > 0 {
-		out := append([]string{}, cfg.Models...)
-		if len(out) > probeModelLimit {
-			out = out[:probeModelLimit]
-		}
-		return out
+// probeEligible 判断账号是否值得检测。
+func probeEligible(acc Account) bool {
+	if acc.Status == "disabled" {
+		return false
 	}
+	return acc.SecurityToken != "" || acc.PAT != ""
+}
+
+// catalogModelKeys 返回某档位用于检测的模型 key（模型目录前 probeModelLimit 个）。
+func (a *App) catalogModelKeys(ctx context.Context, edition string) []string {
 	catalog := a.modelCatalog(ctx, edition)
 	out := make([]string, 0, probeModelLimit)
 	for _, m := range catalog {
@@ -55,63 +67,85 @@ func (a *App) probeModelsFor(ctx context.Context, edition string, cfg ProbeSetti
 	return out
 }
 
-// runProbeAll 跑一轮检测（onlyAccountID 非空时只测该账号）。
-func (a *App) runProbeAll(ctx context.Context, onlyAccountID string) {
-	if !a.probing.CompareAndSwap(false, true) {
-		return
+// probeAccountTasks 构建「检查这个账号的全部模型」任务。
+func (a *App) probeAccountTasks(ctx context.Context, acc Account) []probeTask {
+	models := a.catalogModelKeys(ctx, acc.Edition)
+	tasks := make([]probeTask, 0, len(models))
+	for _, model := range models {
+		tasks = append(tasks, probeTask{account: acc, model: model})
 	}
-	defer a.probing.Store(false)
+	return tasks
+}
 
-	cfg := a.store.ProbeSetting()
-	sem := make(chan struct{}, cfg.Concurrency)
+// probeModelTasks 构建「检查这个模型在所有账号上的表现」任务。
+// Cloud/PAT 账号每次请求都会新建会话，模型级批量检测默认跳过；要测单个 PAT 账号请用它自己的「检测」。
+func (a *App) probeModelTasks(model string) []probeTask {
+	tasks := make([]probeTask, 0, 8)
+	for _, edition := range editionList {
+		for _, acc := range a.store.Accounts(edition) {
+			if !probeEligible(acc) || acc.PAT != "" {
+				continue
+			}
+			tasks = append(tasks, probeTask{account: acc, model: model})
+		}
+	}
+	return tasks
+}
+
+// startProbe 在后台执行一批检测；已有检测在跑时返回 false。
+func (a *App) startProbe(ctx context.Context, build func() []probeTask) bool {
+	if !a.probing.CompareAndSwap(false, true) {
+		return false
+	}
+	go func() {
+		defer a.probing.Store(false)
+		tasks := build()
+		if len(tasks) == 0 {
+			logf("可用性检测：没有可检测的账号或模型")
+			return
+		}
+		if len(tasks) > probeTaskCap {
+			tasks = tasks[:probeTaskCap]
+		}
+		a.runProbeTasks(ctx, tasks)
+	}()
+	return true
+}
+
+// runProbeTasks 并发执行检测并落盘结果。
+func (a *App) runProbeTasks(ctx context.Context, tasks []probeTask) {
+	sem := make(chan struct{}, probeConcurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	results := make([]Availability, 0, 16)
+	results := make([]Availability, 0, len(tasks))
 
-	for _, edition := range editionList {
-		models := a.probeModelsFor(ctx, edition, cfg)
-		if len(models) == 0 {
-			continue
-		}
-		for _, acc := range a.store.Accounts(edition) {
-			if onlyAccountID != "" && acc.ID != onlyAccountID {
-				continue
-			}
-			if acc.Status == "disabled" || (acc.SecurityToken == "" && acc.PAT == "") {
-				continue
-			}
-			// Cloud 后端每次请求都会新建会话，默认不参与自动检测。
-			if acc.PAT != "" && !cfg.Cloud {
-				continue
-			}
-			for _, model := range models {
-				wg.Add(1)
-				sem <- struct{}{}
-				go func(acc Account, model string) {
-					defer wg.Done()
-					defer func() { <-sem }()
-					res := a.probeAccountModel(ctx, acc, model)
-					mu.Lock()
-					results = append(results, res)
-					mu.Unlock()
-				}(acc, model)
-			}
-		}
+	for _, task := range tasks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(task probeTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res := a.probeAccountModel(ctx, task.account, task.model)
+			mu.Lock()
+			results = append(results, res)
+			mu.Unlock()
+		}(task)
 	}
 	wg.Wait()
 
-	if len(results) > 0 {
-		if err := a.store.RecordAvailability(results); err != nil {
-			logf("保存可用性结果失败: %v", err)
-		}
-		ok := 0
-		for _, r := range results {
-			if r.OK {
-				ok++
-			}
-		}
-		logf("可用性检测完成：%d/%d 可用", ok, len(results))
+	if len(results) == 0 {
+		return
 	}
+	if err := a.store.RecordAvailability(results); err != nil {
+		logf("保存可用性结果失败: %v", err)
+	}
+	ok := 0
+	for _, r := range results {
+		if r.OK {
+			ok++
+		}
+	}
+	logf("可用性检测完成：%d/%d 可用", ok, len(results))
 }
 
 // probeAccountModel 对单个（账号 × 模型）做一次最小请求检测。
@@ -256,7 +290,7 @@ func (a *App) refreshAllQuotas(ctx context.Context) {
 
 /* ---------------- 调度 ---------------- */
 
-// startPoolMaintenance 每分钟对齐一次额度巡检与可用性检测。
+// startPoolMaintenance 每分钟对齐一次额度巡检；可用性检测不参与调度，只手动触发。
 func (a *App) startPoolMaintenance(ctx context.Context) {
 	go func() {
 		timer := time.NewTimer(15 * time.Second)
@@ -275,16 +309,9 @@ func (a *App) startPoolMaintenance(ctx context.Context) {
 
 func (a *App) maintainPool(ctx context.Context) {
 	now := time.Now()
-
 	routing := a.store.Routing()
 	if routing.QuotaRefresh > 0 && now.Sub(a.lastQuotaRefresh) >= time.Duration(routing.QuotaRefresh)*time.Minute {
 		a.lastQuotaRefresh = now
 		go a.refreshAllQuotas(ctx)
-	}
-
-	probe := a.store.ProbeSetting()
-	if probe.Enabled && now.Sub(a.lastProbe) >= time.Duration(probe.IntervalMin)*time.Minute {
-		a.lastProbe = now
-		go a.runProbeAll(ctx, "")
 	}
 }

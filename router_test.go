@@ -254,6 +254,35 @@ func TestCanonicalModelName(t *testing.T) {
 	}
 }
 
+func TestProbeModelTasksSkipsCloudAndDisabled(t *testing.T) {
+	s := newTestStore(t)
+	legacy := addTestAccount(t, s, "legacy", 1)
+	cloud, err := s.UpsertAccount(Account{
+		Edition: "domestic", Name: "cloud", UID: "uid-cloud", PAT: "pat-cloud",
+		Status: "active", CreatedAt: 2,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	disabled, err := s.UpsertAccount(Account{
+		Edition: "international", Name: "off", UID: "uid-off", SecurityToken: "t",
+		Status: "disabled", CreatedAt: 3,
+	})
+	if err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+	app := &App{store: s}
+	tasks := app.probeModelTasks("dfmodel")
+	if len(tasks) != 1 || tasks[0].account.ID != legacy.ID {
+		t.Fatalf("模型级检测应只覆盖普通账号，实际 %+v", tasks)
+	}
+	for _, task := range tasks {
+		if task.account.ID == cloud.ID || task.account.ID == disabled.ID {
+			t.Fatalf("不应检测 Cloud/停用账号: %s", task.account.Name)
+		}
+	}
+}
+
 func TestStatusFromMessage(t *testing.T) {
 	cases := map[string]int{
 		"上游 HTTP 429: quota exceeded": 429,
@@ -308,27 +337,6 @@ func TestQuotaExhaustedFromUsage(t *testing.T) {
 	}
 }
 
-func TestNormalizeProbe(t *testing.T) {
-	got := normalizeProbe(ProbeSetting{IntervalMin: 1, Concurrency: 99, Models: []string{" a ", "a", "", "b"}})
-	if got.IntervalMin != probeMinIntervalMin {
-		t.Fatalf("interval = %d, want %d", got.IntervalMin, probeMinIntervalMin)
-	}
-	if got.Concurrency != maxProbeConcurrency {
-		t.Fatalf("concurrency = %d, want %d", got.Concurrency, maxProbeConcurrency)
-	}
-	if len(got.Models) != 2 || got.Models[0] != "a" || got.Models[1] != "b" {
-		t.Fatalf("models = %v, want [a b]", got.Models)
-	}
-
-	def := normalizeProbe(ProbeSetting{})
-	if def.IntervalMin != defaultProbeIntervalMin || def.Concurrency != 3 {
-		t.Fatalf("默认值 = %+v", def)
-	}
-	if def.Models != nil {
-		t.Fatalf("空模型列表应归一成 nil，实际 %v", def.Models)
-	}
-}
-
 func TestNormalizeRouting(t *testing.T) {
 	got := normalizeRouting(RoutingConfig{Mode: "bogus", QuotaRefresh: -5})
 	if got.Mode != modeBalance {
@@ -350,8 +358,5 @@ func TestStateMigrationDefaults(t *testing.T) {
 	}
 	if s.state.Routing.Mode != modeBalance || !s.state.Routing.QuotaGuard || s.state.Routing.QuotaRefresh != 15 {
 		t.Fatalf("旧状态迁移结果异常: %+v", s.state.Routing)
-	}
-	if s.state.Probe.IntervalMin != 30 || s.state.Probe.Concurrency != 3 {
-		t.Fatalf("旧状态检测配置异常: %+v", s.state.Probe)
 	}
 }

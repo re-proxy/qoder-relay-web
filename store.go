@@ -138,9 +138,8 @@ type State struct {
 	CheckinLog []CheckinLogEntry `json:"checkin_log,omitempty"`
 	// Proxy 保存反代监听配置。
 	Proxy ProxyConfig `json:"proxy"`
-	// Routing 保存选号策略，Probe 保存可用性检测配置。
+	// Routing 保存选号策略。
 	Routing RoutingConfig `json:"routing"`
-	Probe   ProbeSetting  `json:"probe"`
 	// Availability 保存最近一轮（账号 × 模型）检测结果。
 	Availability []Availability `json:"availability,omitempty"`
 }
@@ -173,19 +172,6 @@ type RoutingConfig struct {
 	QuotaRefresh int `json:"quota_refresh_min"`
 	// DrainCursor 记录每个档位当前正在耗尽的账号 ID。
 	DrainCursor map[string]string `json:"drain_cursor,omitempty"`
-}
-
-// ProbeSetting 是逐账号逐模型可用性检测的配置。
-type ProbeSetting struct {
-	Enabled bool `json:"enabled"`
-	// IntervalMin 是自动检测间隔（分钟）。
-	IntervalMin int `json:"interval_min"`
-	// Models 为空表示使用模型目录（每个档位最多取 probeModelLimit 个）。
-	Models []string `json:"models,omitempty"`
-	// Concurrency 是单轮检测的并发数。
-	Concurrency int `json:"concurrency,omitempty"`
-	// Cloud 为真时也检测 PAT / Cloud 后端账号（每次会创建会话，开销较大）。
-	Cloud bool `json:"cloud,omitempty"`
 }
 
 // Availability 是一条（账号 × 模型）可用性探测结果。
@@ -280,11 +266,6 @@ func newState() State {
 			QuotaRefresh: 15,
 			DrainCursor:  map[string]string{},
 		},
-		Probe: ProbeSetting{
-			Enabled:     false,
-			IntervalMin: 30,
-			Concurrency: 3,
-		},
 	}
 }
 
@@ -329,16 +310,9 @@ func (s *Store) normalizeLocked() {
 		if !s.state.Routing.QuotaGuard {
 			s.state.Routing.QuotaGuard = true
 		}
-		if s.state.Probe.IntervalMin == 0 {
-			s.state.Probe.IntervalMin = 30
-		}
-		if s.state.Probe.Concurrency == 0 {
-			s.state.Probe.Concurrency = 3
-		}
 		s.state.Schema = stateSchema
 	}
 	s.state.Routing = normalizeRouting(s.state.Routing)
-	s.state.Probe = normalizeProbe(s.state.Probe)
 	if len(s.state.Availability) > maxAvailabilityEntries {
 		s.state.Availability = s.state.Availability[len(s.state.Availability)-maxAvailabilityEntries:]
 	}
@@ -818,40 +792,6 @@ func normalizeRouting(cfg RoutingConfig) RoutingConfig {
 	return cfg
 }
 
-// normalizeProbe 收敛检测配置的取值。
-func normalizeProbe(p ProbeSetting) ProbeSetting {
-	if p.IntervalMin <= 0 {
-		p.IntervalMin = defaultProbeIntervalMin
-	}
-	if p.IntervalMin < probeMinIntervalMin {
-		p.IntervalMin = probeMinIntervalMin
-	}
-	if p.IntervalMin > 1440 {
-		p.IntervalMin = 1440
-	}
-	if p.Concurrency <= 0 {
-		p.Concurrency = 3
-	}
-	if p.Concurrency > maxProbeConcurrency {
-		p.Concurrency = maxProbeConcurrency
-	}
-	models := make([]string, 0, len(p.Models))
-	seen := map[string]bool{}
-	for _, m := range p.Models {
-		m = strings.TrimSpace(m)
-		if m == "" || seen[m] {
-			continue
-		}
-		seen[m] = true
-		models = append(models, m)
-	}
-	p.Models = models
-	if len(p.Models) == 0 {
-		p.Models = nil
-	}
-	return p
-}
-
 // Routing 返回选号配置副本。
 func (s *Store) Routing() RoutingConfig {
 	s.mu.Lock()
@@ -869,23 +809,6 @@ func (s *Store) SetRouting(cfg RoutingConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Routing = normalizeRouting(cfg)
-	return s.saveLocked()
-}
-
-// ProbeSetting 返回可用性检测配置副本。
-func (s *Store) ProbeSetting() ProbeSetting {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	p := s.state.Probe
-	p.Models = append([]string{}, s.state.Probe.Models...)
-	return p
-}
-
-// SetProbeSetting 覆盖可用性检测配置。
-func (s *Store) SetProbeSetting(p ProbeSetting) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.state.Probe = normalizeProbe(p)
 	return s.saveLocked()
 }
 

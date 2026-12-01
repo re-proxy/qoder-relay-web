@@ -53,7 +53,6 @@ type App struct {
 	probing          atomic.Bool
 	quotaRefreshing  atomic.Bool
 	lastQuotaRefresh time.Time
-	lastProbe        time.Time
 
 	proxyMu   sync.Mutex
 	proxyStop map[string]context.CancelFunc
@@ -400,7 +399,6 @@ func (a *App) adminState(w http.ResponseWriter, r *http.Request) {
 		"account_groups":  accountGroups,
 		"editions":        editionOptions(),
 		"routing":         a.store.Routing(),
-		"probe":           a.store.ProbeSetting(),
 		"probe_running":   a.probeRunning(),
 		"availability":    a.store.Availability(),
 	})
@@ -890,49 +888,49 @@ func (a *App) adminRouting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "routing": a.store.Routing()})
 }
 
-// adminProbe 保存可用性检测配置，并可选立刻跑一轮（run=true）。
+// adminProbe 手动触发一次可用性检测。
+// 传 model 检查该模型在所有账号上的表现；传 account_id 检查该账号的全部模型；
+// 两者都传只检查这一对。不做定时扫描，避免无谓消耗额度。
 func (a *App) adminProbe(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Enabled     *bool     `json:"enabled"`
-		IntervalMin *int      `json:"interval_min"`
-		Models      *[]string `json:"models"`
-		Concurrency *int      `json:"concurrency"`
-		Cloud       *bool     `json:"cloud"`
-		Run         bool      `json:"run"`
-		AccountID   string    `json:"account_id"`
+		Model     string `json:"model"`
+		AccountID string `json:"account_id"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		fail(w, http.StatusBadRequest, "invalid_json")
 		return
 	}
-	cfg := a.store.ProbeSetting()
-	if body.Enabled != nil {
-		cfg.Enabled = *body.Enabled
-	}
-	if body.IntervalMin != nil {
-		cfg.IntervalMin = *body.IntervalMin
-	}
-	if body.Models != nil {
-		cfg.Models = *body.Models
-	}
-	if body.Concurrency != nil {
-		cfg.Concurrency = *body.Concurrency
-	}
-	if body.Cloud != nil {
-		cfg.Cloud = *body.Cloud
-	}
-	if err := a.store.SetProbeSetting(cfg); err != nil {
-		fail(w, http.StatusInternalServerError, "storage_write_failed")
+	model := strings.TrimSpace(body.Model)
+	accountID := strings.TrimSpace(body.AccountID)
+	if model == "" && accountID == "" {
+		fail(w, http.StatusBadRequest, "probe_target_required")
 		return
 	}
-	started := false
-	if body.Run {
-		started = !a.probing.Load()
-		go a.runProbeAll(a.root, body.AccountID)
+
+	var started bool
+	if accountID != "" {
+		acc, ok := a.store.Account(accountID)
+		if !ok {
+			fail(w, http.StatusNotFound, "account_not_found")
+			return
+		}
+		if model != "" {
+			started = a.startProbe(a.root, func() []probeTask {
+				return []probeTask{{account: acc, model: model}}
+			})
+		} else {
+			started = a.startProbe(a.root, func() []probeTask {
+				return a.probeAccountTasks(a.root, acc)
+			})
+		}
+	} else {
+		started = a.startProbe(a.root, func() []probeTask {
+			return a.probeModelTasks(model)
+		})
 	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"probe":   a.store.ProbeSetting(),
 		"started": started,
 		"running": a.probing.Load(),
 	})
