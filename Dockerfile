@@ -1,6 +1,10 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.25-alpine AS build
+# 基础镜像可用构建参数换成可用的镜像站（见 README「网络受限 / 镜像加速」）。
+ARG GOLANG_IMAGE=golang:1.25-alpine
+ARG ALPINE_IMAGE=alpine:3.20
+
+FROM ${GOLANG_IMAGE} AS build
 WORKDIR /src
 COPY . ./
 # 前端资源通过 //go:embed web 打进二进制，构建上下文必须带上 web/。
@@ -12,7 +16,7 @@ RUN test -f web/index.html || { \
     }
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/qoder-relay-web .
 
-FROM alpine:3.20
+FROM ${ALPINE_IMAGE}
 RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 10001 relay
 COPY --from=build /out/qoder-relay-web /usr/local/bin/qoder-relay-web
 RUN mkdir -p /data && chown relay:relay /data

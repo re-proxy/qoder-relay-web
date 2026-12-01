@@ -105,6 +105,22 @@ RELAY_DATA_DIR=./data \
 
 需要 Go 1.25+。构建产物是单个静态二进制，前端资源通过 `//go:embed` 内嵌，无需 Node 与构建步骤。
 
+### 网络受限 / 镜像加速
+
+本地构建会拉 `golang:1.25-alpine`（约 300MB）和 `alpine:3.20`。如果构建机解析不了 Docker Hub
+的 CDN（`production.cloudfront.docker.com`）或下载很慢，有两种选择：
+
+1. **不构建**，直接用已发布镜像（约 7MB，见上文 `docker compose pull`）。
+2. **换基础镜像**，无需改 Dockerfile，在仓库根目录的 `.env` 里指定可用镜像站：
+
+   ```bash
+   QODER_GOLANG_IMAGE=docker.m.daocloud.io/library/golang:1.25-alpine
+   QODER_ALPINE_IMAGE=docker.m.daocloud.io/library/alpine:3.20
+   ```
+
+   然后照常 `docker compose up -d --build`。镜像站地址请换成你自己网络里可用的；
+   `docker compose build --build-arg GOLANG_IMAGE=...` 也可以直接覆盖。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |

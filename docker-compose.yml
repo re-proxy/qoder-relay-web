@@ -1,6 +1,11 @@
 services:
   relay:
-    build: .
+    build:
+      context: .
+      args:
+        # 网络受限时可换成可用的镜像站，见 README「网络受限 / 镜像加速」
+        GOLANG_IMAGE: ${QODER_GOLANG_IMAGE:-golang:1.25-alpine}
+        ALPINE_IMAGE: ${QODER_ALPINE_IMAGE:-alpine:3.20}
     image: painwind/qoder-relay-web:latest
     container_name: qoder-relay-web
     restart: unless-stopped
