@@ -92,3 +92,13 @@ location / {
 ```sh
 docker compose up -d --build
 ```
+
+注意：如果你是用上面的稀疏检出拿到仓库的，`web/` 等子目录并不在本地（cone 模式只保留
+根文件与 `deploy/`），而前端通过 `//go:embed web` 编进二进制，构建会报
+`COPY web ./web: "/web": not found`。先补上目录再构建：
+
+```sh
+cd ..
+git sparse-checkout add web    # 或 git sparse-checkout disable
+docker compose up -d --build
+```

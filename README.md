@@ -65,6 +65,15 @@ cp .env.example .env && docker compose up -d
 
 想从源码构建，用 `docker compose up -d --build`；只想拉官方镜像，用 `docker compose pull && docker compose up -d`。
 
+> **在稀疏检出里从源码构建会失败**：`git sparse-checkout set deploy` 只保留根目录文件与
+> `deploy/`，不含 `web/`，而前端是用 `//go:embed web` 打进二进制的，构建会报
+> `COPY web ./web: "/web": not found`。先补齐再构建：
+>
+> ```bash
+> git sparse-checkout add web      # 或 git sparse-checkout disable 恢复完整工作树
+> docker compose up -d --build
+> ```
+
 数据落在命名卷 `qoder-relay-data`（`state.enc` 属主 uid 10001）。若要改用宿主机目录挂载，
 先执行 `chown -R 10001:10001 <目录>`，否则容器会因权限不足反复重启。
 

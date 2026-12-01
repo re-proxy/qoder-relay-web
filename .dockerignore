@@ -1,0 +1,9 @@
+# 构建上下文只需要 Go 源码与内嵌前端。
+.git
+.github
+deploy
+data
+*.enc
+qoder-relay-web
+.DS_Store
+.env

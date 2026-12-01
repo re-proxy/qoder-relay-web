@@ -2,9 +2,14 @@
 
 FROM golang:1.25-alpine AS build
 WORKDIR /src
-COPY go.mod ./
-COPY *.go ./
-COPY web ./web
+COPY . ./
+# 前端资源通过 //go:embed web 打进二进制，构建上下文必须带上 web/。
+# 稀疏检出（git sparse-checkout set deploy）会保留根文件但漏掉 web/，这里给出明确提示。
+RUN test -f web/index.html || { \
+      echo "ERROR: 构建上下文里没有 web/ 目录。" >&2; \
+      echo "       稀疏检出请先执行: git sparse-checkout add web（或 git sparse-checkout disable）" >&2; \
+      exit 1; \
+    }
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/qoder-relay-web .
 
 FROM alpine:3.20
