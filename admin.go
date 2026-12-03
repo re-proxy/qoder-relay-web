@@ -35,6 +35,10 @@ type Config struct {
 	CheckinMinute  int
 	SecureCookie   bool
 	Version        string
+	// DisableSentinelSanitize 关闭「转发前规避上游内容过滤器」（见 sentinel.go）。
+	// 用「禁用」而非「启用」命名，是为了让零值 Config 也默认开启保护——
+	// 漏配时宁可多一层规范化，也不要让每个请求都被上游拒绝。
+	DisableSentinelSanitize bool
 }
 
 // App 是网关运行期状态。

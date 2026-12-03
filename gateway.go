@@ -418,6 +418,14 @@ func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, 
 		exclude[acc.ID] = true
 		acc = a.freshAccount(ctx, acc)
 		req := call.chatRequest(acc)
+		// 规避上游内容过滤器：三个 endpoint 都从这里出去，放这里可以保证不漏。
+		// 详见 sentinel.go。
+		if !a.cfg.DisableSentinelSanitize {
+			if msgs, replaced := sanitizeMessages(req.Messages); replaced > 0 {
+				logf("已规范化 %d 条 system/developer 消息（规避上游内容过滤器）", replaced)
+				req.Messages = msgs
+			}
+		}
 
 		// 排队是「这一刻排不上号」，与账号和凭据无关：按上游给的
 		// retryAfterSeconds 退避后重试同一个账号，不换号、也不进冷却。
@@ -433,14 +441,21 @@ func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, 
 			}
 			lastErr = err
 
-			if isResourceLimit(err.Error()) && worthRetry(err.Error()) {
-				wait := retryWait(err.Error())
-				if waited+wait > totalRetryWait || !sleepCtx(ctx, wait) {
-					return nil, acc, err
+			if isResourceLimit(err.Error()) {
+				if worthRetry(err.Error()) {
+					wait := retryWait(err.Error())
+					if waited+wait > totalRetryWait || !sleepCtx(ctx, wait) {
+						return nil, acc, err
+					}
+					waited += wait
+					logf("账号 %s 排队中，%s 后重试: %v", accountDisplayName(acc), wait, err)
+					continue
 				}
-				waited += wait
-				logf("账号 %s 排队中，%s 后重试: %v", accountDisplayName(acc), wait, err)
-				continue
+				// 不是排队（isQueued:false / queueCount:0）却报 10605，说明是内容
+				// 层面的拒绝：换账号、刷新 token、打冷却都不会有用，还会把唯一
+				// 的账号锁死 30 秒，导致后面所有请求都「没有可用账号」。
+				// 直接把错误交给调用方，账号状态保持不变。
+				return nil, acc, err
 			}
 
 			status := statusOf(err)

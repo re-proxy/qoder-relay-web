@@ -111,6 +111,9 @@ func loadConfig() (Config, error) {
 		CheckinMinute:  envInt("RELAY_CHECKIN_MINUTE", 30),
 		SecureCookie:   envBool("RELAY_SECURE_COOKIE", false),
 		Version:        "1.0.0",
+		// 规避上游内容过滤器（默认开启）；上游解除限制后可设
+		// RELAY_SANITIZE_SENTINEL=false 回到透明转发。
+		DisableSentinelSanitize: !envBool("RELAY_SANITIZE_SENTINEL", true),
 	}
 	if cfg.MasterKey == "" {
 		return cfg, errors.New("RELAY_MASTER_KEY 未设置：请用 `qoder-relay-web keygen` 生成后填入")
