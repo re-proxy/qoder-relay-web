@@ -208,7 +208,9 @@ func (a *App) finishProbe(res Availability, acc Account, started time.Time, stat
 		return res
 	}
 	// 登录态问题对整账号生效，与模型无关，直接进入冷却。
-	if status == 401 || status == 403 {
+	// 排队 / 容量受限的 403 是个例外：它不是登录态问题，冷却由代理侧退避处理，
+	// 这里不能把健康账号标成需要重新登录。
+	if status == 401 || (status == 403 && !isResourceLimit(message)) {
 		a.store.MarkFailure(acc.ID, status, message)
 	}
 	return res

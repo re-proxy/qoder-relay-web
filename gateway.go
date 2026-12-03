@@ -395,6 +395,10 @@ func (a *App) inFlightCount(accountID string) int {
 }
 
 // openStream 选账号并建立上游流。首个事件前允许换号重试。
+//
+// 上游把「排队 / 容量受限」（403 + code 10605 + RESOURCE_LIMIT）放在流的第一个
+// 事件里，而不是 HTTP 状态码上，所以这里先预读首事件：既能按 retryAfterSeconds
+// 退避重试，也能让调用方拿到真实错误，而不是一条空流。
 func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, Account, error) {
 	var lastErr error
 	exclude := make(map[string]bool, 3)
@@ -414,36 +418,51 @@ func (a *App) openStream(ctx context.Context, call callSpec) (<-chan chatEvent, 
 		exclude[acc.ID] = true
 		acc = a.freshAccount(ctx, acc)
 		req := call.chatRequest(acc)
-		ch, err := streamChat(ctx, req)
-		if err == nil {
-			return ch, acc, nil
-		}
-		lastErr = err
-		status := statusOf(err)
-		if status == 0 {
-			status = statusFromMessage(err.Error())
-		}
-		if isRequestError(status) {
-			return nil, acc, err
-		}
-		if status == http.StatusUnauthorized || status == http.StatusForbidden {
-			if refreshed, ok := a.refreshAccount(ctx, acc); ok {
-				req.Account = refreshed
-				if ch, err2 := streamChat(ctx, req); err2 == nil {
-					return ch, refreshed, nil
-				} else {
-					lastErr = err2
-					status = statusOf(err2)
-					if status == 0 {
-						status = statusFromMessage(err2.Error())
-					}
-					acc = refreshed
+
+		// 排队是「这一刻排不上号」，与账号和凭据无关：按上游给的
+		// retryAfterSeconds 退避后重试同一个账号，不换号、也不进冷却。
+		waited := time.Duration(0)
+		refreshed := false
+		for {
+			ch, err := openChat(ctx, req)
+			if err == nil {
+				ch, err = peekStream(ctx, ch, firstEventTimeout)
+			}
+			if err == nil {
+				return ch, acc, nil
+			}
+			lastErr = err
+
+			if isResourceLimit(err.Error()) && worthRetry(err.Error()) {
+				wait := retryWait(err.Error())
+				if waited+wait > totalRetryWait || !sleepCtx(ctx, wait) {
+					return nil, acc, err
+				}
+				waited += wait
+				logf("账号 %s 排队中，%s 后重试: %v", accountDisplayName(acc), wait, err)
+				continue
+			}
+
+			status := statusOf(err)
+			if status == 0 {
+				status = statusFromMessage(err.Error())
+			}
+			if isRequestError(status) {
+				return nil, acc, err
+			}
+			if !refreshed && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+				if next, ok := a.refreshAccount(ctx, acc); ok {
+					refreshed = true
+					acc = next
+					req.Account = next
+					continue
 				}
 			}
-		}
-		a.store.MarkFailure(acc.ID, status, lastErr.Error())
-		if quotaExhaustedSignal(status, lastErr.Error()) {
-			a.store.MarkQuotaExhausted(acc.ID, 0, lastErr.Error())
+			a.store.MarkFailure(acc.ID, status, lastErr.Error())
+			if quotaExhaustedSignal(status, lastErr.Error()) {
+				a.store.MarkQuotaExhausted(acc.ID, 0, lastErr.Error())
+			}
+			break
 		}
 	}
 	return nil, Account{}, lastErr
@@ -456,6 +475,8 @@ type chatResult struct {
 	ToolCalls    []ToolCall
 	Usage        TokenUsage
 	FinishReason string
+	// Err 非空表示上游在流中途报了错，这次请求并没有真的成功。
+	Err error
 }
 
 func drainChat(ch <-chan chatEvent) chatResult {
@@ -474,7 +495,9 @@ func drainChat(ch <-chan chatEvent) chatResult {
 			}
 		case "error":
 			res.FinishReason = "error"
-			res.Content += ""
+			if res.Err == nil {
+				res.Err = upstreamEventError(ev.Status, ev.Error)
+			}
 		}
 	}
 	if len(res.ToolCalls) > 0 {
@@ -583,7 +606,7 @@ func (a *App) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	ch, acc, err := a.openStream(r.Context(), call)
 	if err != nil {
 		a.recordUsage(call, acc, TokenUsage{}, started, err)
-		openAIError(w, statusOr(statusOf(err), http.StatusServiceUnavailable), "upstream_error", err.Error())
+		writeUpstreamFailure(w, err, http.StatusServiceUnavailable, false)
 		return
 	}
 	done := a.beginRequest(acc.ID)
@@ -596,7 +619,13 @@ func (a *App) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		res := drainChat(ch)
 		u := res.Usage
 		fillUsage(&u, msgs, res.Content)
-		a.recordUsage(call, acc, u, started, nil)
+		a.recordUsage(call, acc, u, started, res.Err)
+		// 上游在流中途失败时，以前会回一个 HTTP 200 + finish_reason:"error"
+		// 的空响应，客户端以为请求成功了，只看到空内容。这里改成回真实错误。
+		if res.Err != nil {
+			writeUpstreamFailure(w, res.Err, http.StatusBadGateway, false)
+			return
+		}
 		message := map[string]any{"role": "assistant", "content": res.Content}
 		if res.Reasoning != "" {
 			message["reasoning_content"] = res.Reasoning
@@ -672,8 +701,14 @@ func (a *App) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				usage = *ev.Usage
 			}
 		case "error":
-			send(map[string]any{"error": map[string]any{"message": ev.Error, "type": "api_error"}})
-			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", ev.Error))
+			status, message := streamErrorPayload(ev.Status, ev.Error)
+			send(map[string]any{
+				"code":    status,
+				"status":  status,
+				"error":   map[string]any{"message": message, "type": errorKind(status), "status": status},
+				"message": message,
+			})
+			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", message))
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
@@ -724,7 +759,7 @@ func (a *App) handleResponses(w http.ResponseWriter, r *http.Request) {
 	ch, acc, err := a.openStream(r.Context(), call)
 	if err != nil {
 		a.recordUsage(call, acc, TokenUsage{}, started, err)
-		openAIError(w, statusOr(statusOf(err), http.StatusServiceUnavailable), "upstream_error", err.Error())
+		writeUpstreamFailure(w, err, http.StatusServiceUnavailable, false)
 		return
 	}
 	done := a.beginRequest(acc.ID)
@@ -737,7 +772,11 @@ func (a *App) handleResponses(w http.ResponseWriter, r *http.Request) {
 		res := drainChat(ch)
 		u := res.Usage
 		fillUsage(&u, msgs, res.Content)
-		a.recordUsage(call, acc, u, started, nil)
+		a.recordUsage(call, acc, u, started, res.Err)
+		if res.Err != nil {
+			writeUpstreamFailure(w, res.Err, http.StatusBadGateway, false)
+			return
+		}
 		output := make([]any, 0, 3)
 		if res.Reasoning != "" {
 			output = append(output, map[string]any{
@@ -809,8 +848,12 @@ func (a *App) handleResponses(w http.ResponseWriter, r *http.Request) {
 				usage = *ev.Usage
 			}
 		case "error":
-			emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": id, "status": "failed", "error": map[string]any{"message": ev.Error}}})
-			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", ev.Error))
+			status, message := streamErrorPayload(ev.Status, ev.Error)
+			emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{
+				"id": id, "status": "failed",
+				"error": map[string]any{"message": message, "code": status, "type": errorKind(status)},
+			}})
+			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", message))
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
@@ -858,11 +901,7 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 	ch, acc, err := a.openStream(r.Context(), call)
 	if err != nil {
 		a.recordUsage(call, acc, TokenUsage{}, started, err)
-		kind := "api_error"
-		if statusOf(err) == http.StatusUnauthorized {
-			kind = "authentication_error"
-		}
-		anthropicError(w, statusOr(statusOf(err), http.StatusBadGateway), kind, err.Error())
+		writeUpstreamFailure(w, err, http.StatusBadGateway, true)
 		return
 	}
 	done := a.beginRequest(acc.ID)
@@ -874,7 +913,11 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 		res := drainChat(ch)
 		u := res.Usage
 		fillUsage(&u, msgs, res.Content)
-		a.recordUsage(call, acc, u, started, nil)
+		a.recordUsage(call, acc, u, started, res.Err)
+		if res.Err != nil {
+			writeUpstreamFailure(w, res.Err, http.StatusBadGateway, true)
+			return
+		}
 		blocks := make([]any, 0, 3)
 		if res.Reasoning != "" {
 			blocks = append(blocks, map[string]any{"type": "thinking", "thinking": res.Reasoning, "signature": ""})
@@ -979,8 +1022,11 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 				usage = *ev.Usage
 			}
 		case "error":
-			emit("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": ev.Error}})
-			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", ev.Error))
+			status, message := streamErrorPayload(ev.Status, ev.Error)
+			emit("error", map[string]any{"type": "error", "error": map[string]any{
+				"type": errorKind(status), "message": message, "code": status,
+			}})
+			a.recordUsage(call, acc, usage, started, fmt.Errorf("%s", message))
 			return
 		}
 	}

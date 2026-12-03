@@ -953,6 +953,10 @@ func streamChat(ctx context.Context, req ChatRequest) (<-chan chatEvent, error) 
 	return nil, fmt.Errorf("账号既没有 PAT 也没有登录 token，请重新登录或导入")
 }
 
+// openChat 是网关实际调用的上游入口。抽成变量是为了让测试能在不联网、
+// 不碰真实账号的前提下验证「上游失败如何呈现给客户端」这条链路。
+var openChat = streamChat
+
 // mergeToolCalls 按 index 累积流式 tool_calls 分片。
 func mergeToolCalls(acc []ToolCall, incoming []ToolCall) []ToolCall {
 	for _, call := range incoming {

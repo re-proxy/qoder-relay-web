@@ -943,12 +943,20 @@ func (s *Store) MarkSuccess(id string) {
 }
 
 // MarkFailure 标记失败并进入冷却。401/403 升级为更长冷却并可能标记需重新登录。
+//
+// 但 403 并不总是鉴权问题：Qoder 的「排队 / 容量受限」（10605 RESOURCE_LIMIT）
+// 也是 403，它跟账号和凭据毫无关系。以前这种 403 会把一个健康账号打进 10 分钟
+// 鉴权冷却甚至标记 needs_relogin，于是一次排队就把号池里的账号踢没了。
 func (s *Store) MarkFailure(id string, status int, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cooldown := int64(cooldownMS)
-	if status == 401 || status == 403 {
+	authFailure := status == 401 || (status == 403 && !isResourceLimit(message))
+	if authFailure {
 		cooldown = authCooldownMS
+	} else if status == 403 {
+		// 排队/风控类 403：只按普通失败短暂冷却，账号本身没问题。
+		cooldown = int64(resourceLimitCool / time.Millisecond)
 	}
 	now := time.Now().UnixMilli()
 	for i := range s.state.Accounts {
@@ -963,7 +971,7 @@ func (s *Store) MarkFailure(id string, status int, message string) {
 		}
 		a.LastError = "HTTP " + code + ": " + truncateRunes(message, 200)
 		a.UpdatedAt = now
-		if (status == 401 || status == 403) && a.RefreshToken == "" && a.PAT == "" {
+		if authFailure && a.RefreshToken == "" && a.PAT == "" {
 			a.Status = "needs_relogin"
 		}
 		_ = s.saveLocked()
